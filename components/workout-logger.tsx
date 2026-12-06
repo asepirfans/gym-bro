@@ -2,14 +2,53 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { elapsedSecondsSince, remainingRestSeconds } from '@/lib/workout-clock'
+import {
+  buildAddedSetFromHistory,
+  buildInitialSetsFromHistory,
+  formatEditableWeight,
+} from '@/lib/workout-history'
+import {
+  normalizeWorkoutWeight,
+  sanitizeSavedWorkoutSession,
+  type SanitizedSavedWorkoutSession,
+} from '@/lib/workout-save'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Check, Plus, X, Play, Pause, Timer } from 'lucide-react'
+import { Check, Plus, X, Play, Pause, Timer, Gamepad2, ChevronDown, ChevronUp } from 'lucide-react'
 import { getWorkoutTemplate } from '@/app/actions/workout-template'
 import { getExercises } from '@/app/actions/exercises'
-import { saveWorkout, getPreviousWorkoutSets } from '@/app/actions/workouts'
+import { saveWorkout, findCompletedWorkoutByStart, getPreviousWorkoutSets } from '@/app/actions/workouts'
 import { useToast } from '@/components/toast-provider'
+import RestDinoGame from '@/components/rest-dino-game'
+
+const ACTIVE_WORKOUT_EVENT = 'gymbro-active-workout-change'
+
+function readActiveSession(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeActiveSession(key: string, payload: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(payload))
+    window.dispatchEvent(new Event(ACTIVE_WORKOUT_EVENT))
+  } catch (e) {
+    console.error('Failed to persist active workout:', e)
+  }
+}
+
+function clearActiveSession(key: string) {
+  try {
+    localStorage.removeItem(key)
+    window.dispatchEvent(new Event(ACTIVE_WORKOUT_EVENT))
+  } catch (e) {
+    console.error('Failed to clear active workout:', e)
+  }
+}
 
 interface Set {
   setNumber: number
@@ -38,7 +77,8 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   const router = useRouter()
   const searchParams = useSearchParams()
   const routineIdStr = searchParams.get('routineId')
-  const routineId = routineIdStr ? parseInt(routineIdStr) : undefined
+  const parsedRoutineId = routineIdStr ? Number(routineIdStr) : NaN
+  const routineId = Number.isSafeInteger(parsedRoutineId) && parsedRoutineId > 0 ? parsedRoutineId : undefined
   const [activeRoutineId, setActiveRoutineId] = useState(routineId)
   const { warning, error: toastError, success, confirm } = useToast()
 
@@ -63,8 +103,10 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   const [isRestPaused, setIsRestPaused] = useState(false)
   const [autoRestEnabled, setAutoRestEnabled] = useState(true)
   const [restEndsAt, setRestEndsAt] = useState<number | null>(null)
+  const [showDinoGame, setShowDinoGame] = useState(true)
   const audioRef = useRef<AudioContext | null>(null)
   const restFinishedRef = useRef(false)
+  const savingRef = useRef(false)
 
   // Audio & Vibration helpers
   const prepareRestAudio = () => {
@@ -129,7 +171,11 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
     osc.onended = () => { played = true; osc.disconnect(); gain.disconnect() }
     return () => {
       // Let an alarm already playing finish when the display reaches zero.
-      if (!played && ctx.currentTime < at) osc.stop()
+      try {
+        if (!played && ctx.state !== 'closed' && ctx.currentTime < at) osc.stop()
+      } catch {
+        // Ignore if oscillator was already stopped
+      }
     }
   }, [restEndsAt, isRestPaused, isRestActive])
 
@@ -169,8 +215,9 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   }, [isRestActive, isRestPaused, restEndsAt, success])
 
   const startWorkout = () => {
+    if (workoutStarted) return
     setWorkoutStarted(true)
-    setActualStartTime(new Date())
+    setActualStartTime((prev) => prev ?? new Date())
     setElapsedSeconds(0)
   }
 
@@ -204,7 +251,7 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
 
   // Persistent active workout prompt state
   const [resumePromptVisible, setResumePromptVisible] = useState(false)
-  const [savedWorkoutData, setSavedWorkoutData] = useState<any>(null)
+  const [savedWorkoutData, setSavedWorkoutData] = useState<SanitizedSavedWorkoutSession | null>(null)
 
   const loadTemplate = async () => {
     setLoading(true)
@@ -215,28 +262,22 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
 
       if (routineId) {
         const mapped: Exercise[] = template.routineExercises.map((re) => {
-            const prevSets = template.previousSets[re.id] ?? []
-
-            const defaultSets: Set[] = []
-            const setLimit = re.sets || 3
-            for (let s = 1; s <= setLimit; s++) {
-              const prevSet = prevSets[s - 1]
-              defaultSets.push({
-                setNumber: s,
-                reps: re.reps || 10,
-                weight: re.weight ? re.weight.toString() : undefined,
-                completed: false,
-                previousReps: prevSet?.reps || undefined,
-                previousWeight: prevSet?.weight ? prevSet.weight.toString() : undefined,
-              })
-            }
-            return {
-              id: re.id,
-              name: re.name,
-              targetSets: setLimit,
-              sets: defaultSets,
-            }
+          const prevSets = template.previousSets[re.id] ?? []
+          const setLimit = re.sets || 3
+          const defaultSets = buildInitialSetsFromHistory({
+            targetSets: setLimit,
+            templateReps: re.reps,
+            templateWeight: re.weight,
+            previousSets: prevSets,
+            fallbackDefaultReps: 10,
           })
+          return {
+            id: re.id,
+            name: re.name,
+            targetSets: setLimit,
+            sets: defaultSets,
+          }
+        })
         setExercises(mapped)
         if (mapped.length > 0) {
           setCurrentExerciseId(mapped[0].id)
@@ -250,18 +291,21 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   }
 
   useEffect(() => {
-    const saved = localStorage.getItem(storageKey)
+    const saved = readActiveSession(storageKey)
     if (saved) {
       try {
         const parsed = JSON.parse(saved)
-        if (parsed && parsed.workoutStarted) {
-          setSavedWorkoutData(parsed)
+        const sanitized = sanitizeSavedWorkoutSession(parsed)
+        if (sanitized) {
+          setSavedWorkoutData(sanitized)
           setResumePromptVisible(true)
           setLoading(false)
           return
         }
+        clearActiveSession(storageKey)
       } catch (e) {
         console.error('Failed to parse saved workout:', e)
+        clearActiveSession(storageKey)
       }
     }
     loadTemplate()
@@ -270,44 +314,57 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   const handleResumeWorkout = async () => {
     if (!savedWorkoutData) return
     prepareRestAudio()
-    setLoading(true)
+
+    // Re-read & recompute remaining rest against current time in case user waited on the prompt.
+    let sessionToResume = savedWorkoutData
+    const latestRaw = readActiveSession(storageKey)
+    if (latestRaw) {
+      try {
+        const refreshed = sanitizeSavedWorkoutSession(JSON.parse(latestRaw))
+        if (refreshed) sessionToResume = refreshed
+      } catch {
+        // Fall back to already-sanitized savedWorkoutData
+      }
+    }
+
+    // Restore persisted workout immediately so a transient network error cannot wipe out the session.
+    setExercises(sessionToResume.exercises)
+    setNotes(sessionToResume.notes)
+    setActiveRoutineId(sessionToResume.routineId)
+    setActualStartTime(sessionToResume.actualStartTime)
+    setElapsedSeconds(elapsedSecondsSince(sessionToResume.actualStartTime))
+    setDefaultRestDuration(sessionToResume.defaultRestDuration)
+    setAutoRestEnabled(sessionToResume.autoRestEnabled)
+
+    const { rest } = sessionToResume
+    restFinishedRef.current = !rest.active
+    setRestTimeRemaining(rest.remaining)
+    setRestEndsAt(rest.endsAt)
+    setIsRestPaused(rest.paused)
+    setIsRestActive(rest.active)
+    if (rest.expiredWhileAway) {
+      success('Istirahat selesai', 'Waktu istirahat sudah selesai saat kamu meninggalkan aplikasi.')
+    }
+
+    setWorkoutStarted(true)
+    if (sessionToResume.exercises.length > 0) {
+      setCurrentExerciseId(sessionToResume.exercises[0].id)
+    }
+    setResumePromptVisible(false)
+    setLoading(false)
+
+    // Load exercise catalog in the background for the "Tambah gerakan" dropdown.
     try {
       const allExs = await getExercises()
       setDbExercises(allExs as any)
-
-      setExercises(savedWorkoutData.exercises || [])
-      setNotes(savedWorkoutData.notes || '')
-      setActiveRoutineId(savedWorkoutData.routineId)
-      const start = savedWorkoutData.actualStartTime
-        ? new Date(savedWorkoutData.actualStartTime)
-        : new Date(Date.now() - (savedWorkoutData.elapsedSeconds || 0) * 1000)
-      setActualStartTime(start)
-      setElapsedSeconds(elapsedSecondsSince(start))
-      setDefaultRestDuration(savedWorkoutData.defaultRestDuration || 90)
-      setAutoRestEnabled(savedWorkoutData.autoRestEnabled ?? true)
-      if (savedWorkoutData.rest) {
-        const rest = savedWorkoutData.rest
-        const remaining = rest.paused ? rest.remaining : remainingRestSeconds(rest.endsAt || 0)
-        setRestTimeRemaining(remaining)
-        setRestEndsAt(rest.paused ? null : rest.endsAt)
-        setIsRestPaused(rest.paused)
-        setIsRestActive(rest.active && remaining > 0)
-        if (rest.active && !remaining) success('Istirahat selesai', 'Waktu istirahat sudah selesai saat kamu meninggalkan aplikasi.')
-      }
-      setWorkoutStarted(savedWorkoutData.workoutStarted)
-      if (savedWorkoutData.exercises && savedWorkoutData.exercises.length > 0) {
-        setCurrentExerciseId(savedWorkoutData.exercises[0].id)
-      }
     } catch (e) {
-      console.error('Failed to resume workout:', e)
-    } finally {
-      setResumePromptVisible(false)
-      setLoading(false)
+      console.error('Failed to load exercise list while resuming workout:', e)
     }
   }
 
   const handleDiscardSavedWorkout = () => {
-    localStorage.removeItem(storageKey)
+    clearActiveSession(storageKey)
+    setSavedWorkoutData(null)
     setResumePromptVisible(false)
     loadTemplate()
   }
@@ -315,20 +372,17 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   // Autosave active workout state to localStorage
   useEffect(() => {
     if (workoutStarted && !workoutCompleted) {
-      localStorage.setItem(
-        storageKey,
-        JSON.stringify({
-          routineId: activeRoutineId,
-          exercises,
-          notes,
-          actualStartTime: actualStartTime ? actualStartTime.toISOString() : null,
-          elapsedSeconds,
-          workoutStarted,
-          defaultRestDuration,
-          autoRestEnabled,
-          rest: { endsAt: restEndsAt, remaining: restTimeRemaining, paused: isRestPaused, active: isRestActive },
-        })
-      )
+      writeActiveSession(storageKey, {
+        routineId: activeRoutineId,
+        exercises,
+        notes,
+        actualStartTime: actualStartTime ? actualStartTime.toISOString() : null,
+        elapsedSeconds,
+        workoutStarted,
+        defaultRestDuration,
+        autoRestEnabled,
+        rest: { endsAt: restEndsAt, remaining: restTimeRemaining, paused: isRestPaused, active: isRestActive },
+      })
     }
   }, [exercises, notes, actualStartTime, workoutStarted, activeRoutineId, workoutCompleted, storageKey, defaultRestDuration, autoRestEnabled, restEndsAt, isRestPaused, isRestActive, restTimeRemaining])
 
@@ -350,17 +404,11 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
       console.error('Failed to get previous sets for exercise:', e)
     }
 
-    const defaultSets: Set[] = []
     const setLimit = prevSets.length > 0 ? prevSets.length : 3
-    for (let s = 1; s <= setLimit; s++) {
-      const prevSet = prevSets[s - 1]
-      defaultSets.push({
-        setNumber: s,
-        completed: false,
-        previousReps: prevSet?.reps || undefined,
-        previousWeight: prevSet?.weight ? prevSet.weight.toString() : undefined,
-      })
-    }
+    const defaultSets = buildInitialSetsFromHistory({
+      targetSets: setLimit,
+      previousSets: prevSets,
+    })
 
     const newEx: Exercise = {
       id: dbEx.id,
@@ -369,10 +417,11 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
       sets: defaultSets,
     }
 
-    setExercises([...exercises, newEx])
-    if (currentExerciseId === null) {
-      setCurrentExerciseId(newEx.id)
-    }
+    setExercises((prev) => {
+      if (prev.some((e) => e.id === newEx.id)) return prev
+      return [...prev, newEx]
+    })
+    setCurrentExerciseId((prev) => (prev === null ? newEx.id : prev))
     setSelectedAddExerciseId('')
   }
 
@@ -385,11 +434,13 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
       message: `Apakah Anda yakin ingin menghapus "${exercise.name}" beserta seluruh setnya dari sesi latihan ini?`,
       danger: true,
       onConfirm: () => {
-        const updated = exercises.filter((e) => e.id !== exerciseId)
-        setExercises(updated)
-        if (currentExerciseId === exerciseId) {
-          setCurrentExerciseId(updated.length > 0 ? updated[0].id : null)
-        }
+        setExercises((prev) => {
+          const updated = prev.filter((e) => e.id !== exerciseId)
+          setCurrentExerciseId((cur) =>
+            cur === exerciseId ? (updated.length > 0 ? updated[0].id : null) : cur
+          )
+          return updated
+        })
         success('Latihan dihapus', `"${exercise.name}" berhasil dihapus dari sesi.`)
       }
     })
@@ -408,19 +459,15 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
         if (ex.id === exerciseId) {
           const nextSetNumber = ex.sets.length + 1
           const lastSet = ex.sets[ex.sets.length - 1]
-          const prevSet = prevSets[nextSetNumber - 1] || prevSets[prevSets.length - 1]
           return {
             ...ex,
             sets: [
               ...ex.sets,
-              {
-                setNumber: nextSetNumber,
-                reps: lastSet?.reps || 10,
-                weight: lastSet?.weight,
-                completed: false,
-                previousReps: prevSet?.reps || undefined,
-                previousWeight: prevSet?.weight ? prevSet.weight.toString() : undefined,
-              },
+              buildAddedSetFromHistory({
+                nextSetNumber,
+                lastCurrentSet: lastSet,
+                previousSets: prevSets,
+              }),
             ],
           }
         }
@@ -466,8 +513,8 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
       return
     }
 
-    setExercises(
-      exercises.map((ex) => {
+    setExercises((prevExercises) =>
+      prevExercises.map((ex) => {
         if (ex.id === exerciseId) {
           return {
             ...ex,
@@ -480,8 +527,8 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
   }
 
   const removeSet = (exerciseId: number, setIndex: number) => {
-    setExercises(
-      exercises.map((ex) => {
+    setExercises((prevExercises) =>
+      prevExercises.map((ex) => {
         if (ex.id === exerciseId) {
           const filtered = ex.sets.filter((_, index) => index !== setIndex)
           // Re-index set numbers
@@ -496,7 +543,20 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
     )
   }
 
+  const completeAndRedirect = () => {
+    // Mark as completed FIRST to prevent autosave from re-writing localStorage
+    setWorkoutCompleted(true)
+    setIsRestActive(false)
+    setRestEndsAt(null)
+    clearActiveSession(storageKey)
+    success('Latihan tersimpan', 'Sesi latihanmu berhasil dicatat.')
+    router.push('/workouts')
+    router.refresh()
+  }
+
   const finishWorkout = async () => {
+    if (savingRef.current) return
+
     // Only count exercises that have at least one completed set with reps
     const hasCompletedSets = exercises.some((ex) =>
       ex.sets.some((s) => s.completed && (s.reps ?? 0) > 0)
@@ -506,45 +566,78 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
       return
     }
 
-    setSaving(true)
+    let completedExercises: {
+      exerciseId: number
+      sets: { setNumber: number; reps: number; weight?: string }[]
+    }[]
     try {
-      const endTime = new Date()
-      const start = actualStartTime || endTime
-      const duration = Math.max(1, Math.round((endTime.getTime() - start.getTime()) / 60000)) // minutes
-
-      // Only include exercises that have at least one completed set with actual reps
-      const completedExercises = exercises
+      completedExercises = exercises
         .map((ex) => ({
           exerciseId: ex.id,
           sets: ex.sets
             .filter((s) => s.completed && (s.reps ?? 0) > 0)
             .map((s) => ({
               setNumber: s.setNumber,
-              reps: s.reps!,
-              weight: s.weight || undefined,
+              reps: Math.trunc(Number(s.reps)),
+              weight: normalizeWorkoutWeight(s.weight),
             })),
         }))
-        .filter((ex) => ex.sets.length > 0) // drop exercises with no completed sets
+        .filter((ex) => ex.sets.length > 0)
+    } catch (validationErr: any) {
+      warning('Beban tidak valid', validationErr?.message || 'Periksa kembali angka beban pada set yang selesai.')
+      return
+    }
 
+    savingRef.current = true
+    setSaving(true)
+    const endTime = new Date()
+    const start = actualStartTime && Number.isFinite(actualStartTime.getTime()) ? actualStartTime : endTime
+    const startedAtIso = start.toISOString()
+    const duration = Math.max(1, Math.round((endTime.getTime() - start.getTime()) / 60000)) // minutes
+
+    try {
       await saveWorkout({
         routineId: activeRoutineId,
-        startedAt: start.toISOString(),
+        startedAt: startedAtIso,
         duration,
         notes: notes || undefined,
         completedExercises,
       })
 
-      // Mark as completed FIRST to prevent autosave from re-writing localStorage
-      setWorkoutCompleted(true)
-      setIsRestActive(false)
-      localStorage.removeItem(storageKey)
-
-      router.push('/workouts')
-      router.refresh()
-    } catch (err) {
+      completeAndRedirect()
+    } catch (err: any) {
       console.error('Failed to save workout:', err)
-      toastError('Gagal menyimpan', 'Terjadi kesalahan. Coba lagi.')
+      const errMsg = typeof err?.message === 'string' ? err.message : ''
+
+      if (errMsg === 'Unauthorized') {
+        toastError('Sesi berakhir', 'Silakan masuk kembali. Catatan latihanmu masih tersimpan di perangkat ini.')
+        return
+      }
+
+      const isValidationError =
+        errMsg.includes('tidak valid') ||
+        errMsg.includes('melebihi batas') ||
+        errMsg.includes('Minimal satu set')
+
+      if (isValidationError) {
+        toastError('Gagal menyimpan', errMsg)
+        return
+      }
+
+      // If the response failed (e.g. mobile network reset after resuming app), verify whether the server already saved it.
+      try {
+        const existing = await findCompletedWorkoutByStart(startedAtIso)
+        if (existing.found) {
+          completeAndRedirect()
+          return
+        }
+      } catch (verifyErr) {
+        console.error('Failed to verify saved workout after error:', verifyErr)
+      }
+
+      toastError('Gagal menyimpan', 'Terjadi kesalahan koneksi. Coba lagi, progres latihanmu tetap aman.')
     } finally {
+      savingRef.current = false
       setSaving(false)
     }
   }
@@ -756,9 +849,12 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
                   <div className="min-w-0 flex-1">
                     <p className="mb-2 text-sm text-slate-400 font-semibold">
                       Set {set.setNumber}
-                      {set.previousWeight && set.previousReps && (
+                      {(set.previousReps || set.previousWeight !== undefined) && (
                         <span className="text-xs text-slate-500 italic ml-2">
-                          Last: {parseFloat(set.previousWeight)}kg x {set.previousReps} reps
+                          Sebelumnya:{' '}
+                          {set.previousWeight !== undefined && set.previousWeight !== ''
+                            ? `${formatEditableWeight(set.previousWeight)} kg${set.previousReps ? ` × ${set.previousReps} reps` : ''}`
+                            : `${set.previousReps} reps`}
                         </span>
                       )}
                     </p>
@@ -772,7 +868,7 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
                           step={1}
                           type="number"
                           value={set.reps || ''}
-                          onChange={(e) => updateSet(exercise.id, index, 'reps', e.target.value ? parseInt(e.target.value) : '')}
+                          onChange={(e) => updateSet(exercise.id, index, 'reps', e.target.value ? parseInt(e.target.value, 10) : undefined)}
                           placeholder={set.previousReps ? `${set.previousReps}` : '0'}
                           className="w-full rounded border border-slate-600 bg-slate-700 px-2 py-1 text-white"
                         />
@@ -783,9 +879,9 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
                           id={`weight-${exercise.id}-${index}`}
                           inputMode="decimal"
                           type="text"
-                          value={set.weight || ''}
+                          value={set.weight ?? ''}
                           onChange={(e) => updateSet(exercise.id, index, 'weight', e.target.value)}
-                          placeholder={set.previousWeight ? `${parseFloat(set.previousWeight)}` : '0'}
+                          placeholder={set.previousWeight !== undefined && set.previousWeight !== '' ? `${formatEditableWeight(set.previousWeight)}` : '0'}
                           className="w-full rounded border border-slate-600 bg-slate-700 px-2 py-1 text-white"
                         />
                       </div>
@@ -859,7 +955,9 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
                   danger: true,
                   onConfirm: () => {
                     setWorkoutCompleted(true)
-                    localStorage.removeItem(storageKey)
+                    setIsRestActive(false)
+                    setRestEndsAt(null)
+                    clearActiveSession(storageKey)
                     router.push('/workouts')
                     router.refresh()
                   }
@@ -883,10 +981,10 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
 
       {/* Rest Timer Floating Overlay */}
       {isRestActive && restTimeRemaining > 0 && (
-        <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 sm:w-[340px] max-h-[80dvh] overflow-y-auto">
+        <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 sm:w-[376px] max-h-[85dvh] overflow-y-auto">
           <Card className="border-orange-500 bg-slate-950 shadow-lg overflow-hidden">
             
-            <CardContent className="p-4 space-y-4">
+            <CardContent className="p-4 space-y-3.5">
               {/* Header */}
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
@@ -972,6 +1070,28 @@ export default function WorkoutLogger({ userId }: { userId?: string }) {
                 >
                   Lewati
                 </Button>
+              </div>
+
+              {/* Dino Break Mini-Game */}
+              <div className="border-t border-slate-800 pt-3 space-y-2.5">
+                <button
+                  type="button"
+                  className="dino-break-toggle"
+                  aria-expanded={showDinoGame}
+                  aria-controls="rest-dino-break-panel"
+                  onClick={() => setShowDinoGame((prev) => !prev)}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Gamepad2 size={16} aria-hidden="true" />
+                    <span>{showDinoGame ? 'Sembunyikan Dino Break' : 'Main Dino Break sambil istirahat'}</span>
+                  </span>
+                  {showDinoGame ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+                </button>
+                {showDinoGame && (
+                  <div id="rest-dino-break-panel">
+                    <RestDinoGame isRestPaused={isRestPaused} />
+                  </div>
+                )}
               </div>
 
               {/* Presets Settings */}

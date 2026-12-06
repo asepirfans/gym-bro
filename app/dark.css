@@ -94,6 +94,19 @@
 .dark .journal-dot, .dark .journal-completion > div > span { background: #b3c69b; }
 .dark .set-check-empty { border-color: #b79a80; }
 .dark ::selection { background: #e4a17d; color: #251b14; }
+.dark .dino-break-toggle, .dark .dino-break-shell { background: var(--card); border-color: var(--border); color: var(--foreground); }
+.dark .dino-break-toggle:hover { background: #352b23; border-color: #9b8069; }
+.dark .dino-break-title, .dark .dino-break-scores > strong { color: var(--foreground); }
+.dark .dino-break-scores > span { color: var(--muted-foreground); }
+.dark .dino-break-scores > strong.is-milestone { color: var(--primary); }
+.dark .dino-break-stage { background: #1c1713; border-color: #9b8069; }
+.dark .dino-break-stage:hover { border-color: var(--primary); }
+.dark .dino-break-overlay { background: #261f1af0; border-color: var(--border); color: var(--foreground); }
+.dark .dino-break-jump-btn { background: var(--primary); color: var(--primary-foreground); }
+.dark .dino-break-jump-btn:hover { background: #efb18b; }
+.dark .dino-break-icon-btn { background: var(--card); border-color: #9b8069; color: var(--foreground); }
+.dark .dino-break-icon-btn:hover { background: #352b23; }
+.dark .dino-break-icon-btn[aria-pressed='true'] { background: var(--secondary); border-color: var(--primary); color: var(--primary); }
 
 @media (max-width: 380px) {
   .app-header-inner { padding: 14px 16px; gap: 8px; }

@@ -8,6 +8,18 @@ import { Play, Trash2 } from 'lucide-react'
 import { useToast } from '@/components/toast-provider'
 import { elapsedSecondsSince } from '@/lib/workout-clock'
 
+const ACTIVE_WORKOUT_EVENT = 'gymbro-active-workout-change'
+
+function formatBannerElapsed(seconds: number) {
+  const hrs = Math.floor(seconds / 3600)
+  const mins = Math.floor((seconds % 3600) / 60)
+  const secs = seconds % 60
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`
+}
+
 export default function ActiveWorkoutBanner({ userId }: { userId?: string }) {
   const router = useRouter()
   const [activeWorkout, setActiveWorkout] = useState<any>(null)
@@ -18,13 +30,20 @@ export default function ActiveWorkoutBanner({ userId }: { userId?: string }) {
 
   useEffect(() => {
     const checkActive = () => {
-      const saved = localStorage.getItem(storageKey)
+      let saved: string | null = null
+      try {
+        saved = localStorage.getItem(storageKey)
+      } catch {
+        setActiveWorkout(null)
+        return
+      }
       if (saved) {
         try {
           const parsed = JSON.parse(saved)
           if (parsed && parsed.workoutStarted) {
             setActiveWorkout(parsed)
             if (parsed.actualStartTime) setElapsed(elapsedSecondsSince(parsed.actualStartTime))
+            else setElapsed(Math.max(0, Number(parsed.elapsedSeconds) || 0))
             return
           }
         } catch (e) {
@@ -36,12 +55,14 @@ export default function ActiveWorkoutBanner({ userId }: { userId?: string }) {
 
     checkActive()
     window.addEventListener('storage', checkActive)
+    window.addEventListener(ACTIVE_WORKOUT_EVENT, checkActive)
     const interval = setInterval(checkActive, 1000)
     window.addEventListener('focus', checkActive)
     document.addEventListener('visibilitychange', checkActive)
 
     return () => {
       window.removeEventListener('storage', checkActive)
+      window.removeEventListener(ACTIVE_WORKOUT_EVENT, checkActive)
       clearInterval(interval)
       window.removeEventListener('focus', checkActive)
       document.removeEventListener('visibilitychange', checkActive)
@@ -56,7 +77,12 @@ export default function ActiveWorkoutBanner({ userId }: { userId?: string }) {
       message: 'Sesi workout yang sedang berjalan akan dihapus permanen. Semua progres latihan aktif saat ini akan hilang.',
       danger: true,
       onConfirm: () => {
-        localStorage.removeItem(storageKey)
+        try {
+          localStorage.removeItem(storageKey)
+          window.dispatchEvent(new Event(ACTIVE_WORKOUT_EVENT))
+        } catch (e) {
+          console.error(e)
+        }
         setActiveWorkout(null)
         success('Sesi dihapus', 'Sesi workout aktif telah dihapus.')
         router.refresh()
@@ -77,7 +103,7 @@ export default function ActiveWorkoutBanner({ userId }: { userId?: string }) {
               Workout sedang berjalan!
             </p>
             <p className="text-xs text-slate-400 mt-0.5">
-              {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} berjalan · {activeWorkout.exercises?.length || 0} gerakan dalam sesi ini.
+              {formatBannerElapsed(elapsed)} berjalan · {activeWorkout.exercises?.length || 0} gerakan dalam sesi ini.
             </p>
           </div>
         </div>

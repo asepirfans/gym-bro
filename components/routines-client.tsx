@@ -38,6 +38,7 @@ export default function RoutinesClient() {
   const [sharingRoutineId, setSharingRoutineId] = useState<number | null>(null)
   const [shareTargetUsername, setShareTargetUsername] = useState('')
   const [shareLoading, setShareLoading] = useState(false)
+  const [respondingShareId, setRespondingShareId] = useState<number | null>(null)
   const shareDialog = useRef<HTMLDialogElement>(null)
   const shareInput = useRef<HTMLInputElement>(null)
 
@@ -90,10 +91,11 @@ export default function RoutinesClient() {
   const handleShareSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!sharingRoutineId || !shareTargetUsername.trim()) return
+    const cleanTarget = shareTargetUsername.trim().replace(/^@+/, '')
     setShareLoading(true)
     try {
-      await shareRoutineToUser(sharingRoutineId, shareTargetUsername)
-      success('Rutinitas Dikirim', `Rutinitas berhasil dibagikan kepada @${shareTargetUsername}`)
+      await shareRoutineToUser(sharingRoutineId, cleanTarget)
+      success('Rutinitas Dikirim', `Rutinitas berhasil dibagikan kepada @${cleanTarget}`)
       setSharingRoutineId(null)
       setShareTargetUsername('')
     } catch (err: any) {
@@ -105,6 +107,8 @@ export default function RoutinesClient() {
   }
 
   const handleRespond = async (shareId: number, action: 'accept' | 'decline') => {
+    if (respondingShareId !== null) return
+    setRespondingShareId(shareId)
     try {
       await respondToSharedRoutine(shareId, action)
       success(
@@ -123,9 +127,11 @@ export default function RoutinesClient() {
       if (action === 'accept') {
         setActiveTab('custom')
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to respond:', err)
-      error('Gagal memproses', 'Terjadi kesalahan saat memproses rutinitas.')
+      error('Gagal memproses', err?.message || 'Terjadi kesalahan saat memproses rutinitas.')
+    } finally {
+      setRespondingShareId(null)
     }
   }
 
@@ -323,6 +329,7 @@ export default function RoutinesClient() {
                     <Button
                       size="sm"
                       variant="outline"
+                      disabled={respondingShareId === share.id}
                       onClick={() => handleRespond(share.id, 'decline')}
                       className="text-red-400 hover:text-red-300 border-slate-800 bg-slate-900/30 hover:bg-red-950/20 hover:border-red-900/30 cursor-pointer"
                     >
@@ -331,10 +338,15 @@ export default function RoutinesClient() {
                     </Button>
                     <Button
                       size="sm"
+                      disabled={respondingShareId === share.id}
                       onClick={() => handleRespond(share.id, 'accept')}
                       className="bg-orange-500 hover:bg-orange-600 text-white font-medium cursor-pointer shadow-md shadow-orange-500/10"
                     >
-                      <Check className="h-3.5 w-3.5 mr-1" />
+                      {respondingShareId === share.id ? (
+                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                      ) : (
+                        <Check className="h-3.5 w-3.5 mr-1" />
+                      )}
                       Terima
                     </Button>
                   </div>

@@ -82,14 +82,14 @@ export async function authenticateUser(email: string, password: string) {
 }
 
 export const getSession = cache(async () => {
+  const cookieStore = await cookies()
+  const sessionToken = cookieStore.get('better-auth.session_token')?.value
+
+  if (!sessionToken) {
+    return null
+  }
+
   try {
-    const cookieStore = await cookies()
-    const sessionToken = cookieStore.get('better-auth.session_token')?.value
-
-    if (!sessionToken) {
-      return null
-    }
-
     const sessionResult = await pool.query(
       'SELECT u.id, u.email, u.name FROM "session" s JOIN "user" u ON s.userId = u.id WHERE s.token = $1 AND s.expiresAt > NOW()',
       [sessionToken]

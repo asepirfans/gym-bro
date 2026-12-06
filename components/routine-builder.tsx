@@ -8,7 +8,8 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Plus, X } from 'lucide-react'
 import { getExercises } from '@/app/actions/exercises'
-import { createRoutine, addExerciseToRoutine } from '@/app/actions/routines'
+import { createRoutineWithExercises } from '@/app/actions/routines'
+import { normalizeWorkoutWeight } from '@/lib/workout-save'
 import { useToast } from '@/components/toast-provider'
 
 interface DbExercise {
@@ -20,7 +21,7 @@ interface DbExercise {
 interface RoutineExercise {
   exerciseId: number
   exerciseName: string
-  sets: number
+  sets?: number
   reps?: number
   weight?: string
 }
@@ -78,44 +79,57 @@ export default function RoutineBuilder() {
     setExercises(exercises.filter((_, i) => i !== index))
   }
 
-  const updateExercise = (index: number, field: string, value: string | number) => {
-    const updated = [...exercises]
-    updated[index] = { ...updated[index], [field]: value }
-    setExercises(updated)
+  const updateExercise = (index: number, field: keyof RoutineExercise, value: string | number | undefined) => {
+    setExercises((prev) => {
+      const updated = [...prev]
+      updated[index] = { ...updated[index], [field]: value }
+      return updated
+    })
   }
 
   const handleSave = async () => {
-    if (!routineName || exercises.length === 0) {
+    if (!routineName.trim() || exercises.length === 0) {
       warning('Rutinitas belum lengkap', 'Masukkan nama rutinitas dan tambahkan minimal satu exercise.')
+      return
+    }
+
+    let payloadExercises: { exerciseId: number; sets: number; reps?: number; weight?: string }[]
+    try {
+      payloadExercises = exercises.map((ex) => {
+        const sets = Number(ex.sets)
+        if (!Number.isSafeInteger(sets) || sets < 1 || sets > 50) {
+          throw new Error(`Jumlah set untuk "${ex.exerciseName}" harus antara 1 sampai 50.`)
+        }
+        const reps = ex.reps === undefined ? undefined : Number(ex.reps)
+        if (reps !== undefined && (!Number.isSafeInteger(reps) || reps < 1 || reps > 10_000)) {
+          throw new Error(`Jumlah repetisi untuk "${ex.exerciseName}" tidak valid.`)
+        }
+        return {
+          exerciseId: ex.exerciseId,
+          sets,
+          reps,
+          weight: normalizeWorkoutWeight(ex.weight),
+        }
+      })
+    } catch (validationErr: any) {
+      warning('Data belum valid', validationErr?.message || 'Periksa kembali set, repetisi, dan beban.')
       return
     }
 
     setLoading(true)
     try {
-      // 1. Create Routine
-      const newRoutine = await createRoutine({
-        name: routineName,
-        description: routineDescription || undefined,
+      await createRoutineWithExercises({
+        name: routineName.trim(),
+        description: routineDescription.trim() || undefined,
+        exercises: payloadExercises,
       })
 
-      // 2. Add Exercises
-      for (let i = 0; i < exercises.length; i++) {
-        const ex = exercises[i]
-        await addExerciseToRoutine({
-          routineId: newRoutine.id,
-          exerciseId: ex.exerciseId,
-          sets: ex.sets,
-          reps: ex.reps,
-          weight: ex.weight || undefined,
-          orderIndex: i,
-        })
-      }
-
+      success('Rutinitas tersimpan', 'Rutinitas barumu siap dipakai latihan.')
       router.push('/routines')
       router.refresh()
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to create routine:', err)
-      toastError('Gagal menyimpan', 'Terjadi kesalahan saat menyimpan rutinitas.')
+      toastError('Gagal menyimpan', err?.message || 'Terjadi kesalahan saat menyimpan rutinitas.')
     } finally {
       setLoading(false)
     }
@@ -223,11 +237,14 @@ export default function RoutineBuilder() {
                         <input
                           id={`routine-sets-${index}`}
                           type="number"
-                          value={exercise.sets}
-                          onChange={(e) => updateExercise(index, 'sets', parseInt(e.target.value))}
+                          value={exercise.sets ?? ''}
+                          onChange={(e) => {
+                            const parsed = e.target.value ? parseInt(e.target.value, 10) : undefined
+                            updateExercise(index, 'sets', Number.isFinite(parsed) ? parsed : undefined)
+                          }}
                           className="w-full rounded border border-slate-600 bg-slate-700 px-2 py-1 text-white"
                           min="1"
-                          max="10"
+                          max="50"
                         />
                       </div>
                       <div>
@@ -235,8 +252,11 @@ export default function RoutineBuilder() {
                         <input
                           id={`routine-reps-${index}`}
                           type="number"
-                          value={exercise.reps || ''}
-                          onChange={(e) => updateExercise(index, 'reps', e.target.value ? parseInt(e.target.value) : '')}
+                          value={exercise.reps ?? ''}
+                          onChange={(e) => {
+                            const parsed = e.target.value ? parseInt(e.target.value, 10) : undefined
+                            updateExercise(index, 'reps', Number.isFinite(parsed) ? parsed : undefined)
+                          }}
                           className="w-full rounded border border-slate-600 bg-slate-700 px-2 py-1 text-white"
                           placeholder="0"
                         />

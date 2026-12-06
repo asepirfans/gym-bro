@@ -11,18 +11,19 @@ function hashPassword(password: string): string {
 export async function POST(request: Request) {
   try {
     const { email, password } = await request.json()
+    const cleanEmail = typeof email === 'string' ? email.trim() : ''
 
-    if (!email || !password) {
+    if (!cleanEmail || typeof password !== 'string' || !password) {
       return Response.json(
         { error: 'Missing email or password' },
         { status: 400 }
       )
     }
 
-    // Get user
+    // Get user (case-insensitive email lookup)
     const userResult = await pool.query(
-      'SELECT id, name, email FROM "user" WHERE email = $1',
-      [email]
+      'SELECT id, name, email FROM "user" WHERE LOWER(email) = LOWER($1)',
+      [cleanEmail]
     )
 
     if (userResult.rows.length === 0) {

@@ -2,7 +2,8 @@
 
 import { getSession } from '@/lib/simple-auth'
 import { db } from '@/lib/db'
-import { routine, routineExercise, user } from '@/lib/db/schema'
+import { routine, routineExercise, routineShare, exercise, user } from '@/lib/db/schema'
+import { normalizeWorkoutWeight } from '@/lib/workout-save'
 import { eq, and, or } from 'drizzle-orm'
 import { revalidatePath } from 'next/cache'
 
@@ -47,10 +48,14 @@ export async function getRoutine(id: number) {
 // Create routine
 export async function createRoutine(data: { name: string; description?: string }) {
   const userId = await getUserId()
+  const cleanName = data.name.trim()
+  if (!cleanName) throw new Error('Nama rutinitas tidak boleh kosong')
+
   const result = await db
     .insert(routine)
     .values({
-      ...data,
+      name: cleanName,
+      description: data.description?.trim() || undefined,
       userId,
     })
     .returning()
@@ -59,15 +64,94 @@ export async function createRoutine(data: { name: string; description?: string }
   return result[0]
 }
 
+// Create a routine and all its exercises atomically in a single transaction
+export async function createRoutineWithExercises(data: {
+  name: string
+  description?: string
+  exercises: {
+    exerciseId: number
+    sets: number
+    reps?: number
+    weight?: string
+  }[]
+}) {
+  const userId = await getUserId()
+  const cleanName = data.name.trim()
+  if (!cleanName) throw new Error('Nama rutinitas tidak boleh kosong')
+  if (!Array.isArray(data.exercises) || data.exercises.length === 0) {
+    throw new Error('Tambahkan minimal satu gerakan ke rutinitas')
+  }
+
+  const normalizedExercises = data.exercises.map((ex, index) => {
+    const exerciseId = Number(ex.exerciseId)
+    const sets = Number(ex.sets)
+    const reps = ex.reps === undefined || ex.reps === null ? undefined : Number(ex.reps)
+
+    if (!Number.isSafeInteger(exerciseId) || exerciseId <= 0) {
+      throw new Error('Gerakan rutinitas tidak valid')
+    }
+    if (!Number.isSafeInteger(sets) || sets < 1 || sets > 50) {
+      throw new Error('Jumlah set harus antara 1 sampai 50')
+    }
+    if (reps !== undefined && (!Number.isSafeInteger(reps) || reps < 1 || reps > 10_000)) {
+      throw new Error('Jumlah repetisi tidak valid')
+    }
+
+    return {
+      exerciseId,
+      sets,
+      reps,
+      weight: normalizeWorkoutWeight(ex.weight),
+      orderIndex: index,
+    }
+  })
+
+  const created = await db.transaction(async (tx) => {
+    const [newRoutine] = await tx
+      .insert(routine)
+      .values({
+        name: cleanName,
+        description: data.description?.trim() || undefined,
+        userId,
+      })
+      .returning()
+
+    await tx.insert(routineExercise).values(
+      normalizedExercises.map((ex) => ({
+        routineId: newRoutine.id,
+        exerciseId: ex.exerciseId,
+        sets: ex.sets,
+        reps: ex.reps,
+        weight: ex.weight,
+        orderIndex: ex.orderIndex,
+      })),
+    )
+
+    return newRoutine
+  })
+
+  revalidatePath('/routines')
+  revalidatePath('/')
+  return created
+}
+
 // Update routine
 export async function updateRoutine(
   id: number,
   data: { name?: string; description?: string; isActive?: boolean },
 ) {
   const userId = await getUserId()
+  const updateData = {
+    ...data,
+    ...(data.name !== undefined ? { name: data.name.trim() } : {}),
+  }
+  if (updateData.name !== undefined && !updateData.name) {
+    throw new Error('Nama rutinitas tidak boleh kosong')
+  }
+
   const result = await db
     .update(routine)
-    .set(data)
+    .set(updateData)
     .where(and(eq(routine.id, id), eq(routine.userId, userId)))
     .returning()
 
@@ -75,14 +159,24 @@ export async function updateRoutine(
   return result[0]
 }
 
-// Delete routine
+// Delete routine and its child rows atomically
 export async function deleteRoutine(id: number) {
   const userId = await getUserId()
-  await db
-    .delete(routine)
-    .where(and(eq(routine.id, id), eq(routine.userId, userId)))
+
+  await db.transaction(async (tx) => {
+    const deleted = await tx
+      .delete(routine)
+      .where(and(eq(routine.id, id), eq(routine.userId, userId)))
+      .returning({ id: routine.id })
+
+    if (deleted.length > 0) {
+      await tx.delete(routineExercise).where(eq(routineExercise.routineId, id))
+      await tx.delete(routineShare).where(eq(routineShare.routineId, id))
+    }
+  })
 
   revalidatePath('/routines')
+  revalidatePath('/')
 }
 
 // Add exercise to routine
@@ -100,14 +194,27 @@ export async function addExerciseToRoutine(data: {
 
   // Verify user owns the routine
   const routineData = await db
-    .select()
+    .select({ id: routine.id })
     .from(routine)
     .where(and(eq(routine.id, data.routineId), eq(routine.userId, userId)))
 
   if (!routineData.length) throw new Error('Routine not found')
 
-  const result = await db.insert(routineExercise).values(data).returning()
-  revalidatePath(`/routines/${data.routineId}`)
+  const sets = Number(data.sets)
+  if (!Number.isSafeInteger(sets) || sets < 1 || sets > 50) {
+    throw new Error('Jumlah set tidak valid')
+  }
+
+  const result = await db
+    .insert(routineExercise)
+    .values({
+      ...data,
+      sets,
+      weight: normalizeWorkoutWeight(data.weight),
+    })
+    .returning()
+
+  revalidatePath('/routines')
   return result[0]
 }
 
@@ -117,14 +224,22 @@ export async function removeExerciseFromRoutine(routineId: number, routineExerci
 
   // Verify user owns the routine
   const routineData = await db
-    .select()
+    .select({ id: routine.id })
     .from(routine)
     .where(and(eq(routine.id, routineId), eq(routine.userId, userId)))
 
   if (!routineData.length) throw new Error('Routine not found')
 
-  await db.delete(routineExercise).where(eq(routineExercise.id, routineExerciseId))
-  revalidatePath(`/routines/${routineId}`)
+  await db
+    .delete(routineExercise)
+    .where(
+      and(
+        eq(routineExercise.id, routineExerciseId),
+        eq(routineExercise.routineId, routineId),
+      ),
+    )
+
+  revalidatePath('/routines')
 }
 
 // Fetch exercises belonging to a routine (with default sets/reps/weights)
@@ -133,7 +248,7 @@ export async function getRoutineExercises(routineId: number) {
 
   // Verify ownership, template or public status
   const routineData = await db
-    .select()
+    .select({ id: routine.id })
     .from(routine)
     .where(
       and(
@@ -148,18 +263,16 @@ export async function getRoutineExercises(routineId: number) {
 
   if (!routineData.length) throw new Error('Routine not found')
 
-  const exerciseTable = require('@/lib/db/schema').exercise // Import here to avoid circular dependencies if any
-
   return db
     .select({
-      id: exerciseTable.id,
-      name: exerciseTable.name,
+      id: exercise.id,
+      name: exercise.name,
       sets: routineExercise.sets,
       reps: routineExercise.reps,
       weight: routineExercise.weight,
     })
     .from(routineExercise)
-    .innerJoin(exerciseTable, eq(routineExercise.exerciseId, exerciseTable.id))
+    .innerJoin(exercise, eq(routineExercise.exerciseId, exercise.id))
     .where(eq(routineExercise.routineId, routineId))
     .orderBy(routineExercise.orderIndex)
 }
@@ -167,10 +280,29 @@ export async function getRoutineExercises(routineId: number) {
 // Share a routine directly to another user by username
 export async function shareRoutineToUser(routineId: number, receiverUsername: string) {
   const senderId = await getUserId()
-  const cleanUsername = receiverUsername.trim().toLowerCase()
+  const cleanUsername = receiverUsername.trim().replace(/^@+/, '').toLowerCase()
 
   if (!cleanUsername) {
     throw new Error('Username tidak boleh kosong')
+  }
+
+  // Verify sender owns or can access this routine
+  const routineAccess = await db
+    .select({ id: routine.id })
+    .from(routine)
+    .where(
+      and(
+        eq(routine.id, routineId),
+        or(
+          eq(routine.userId, senderId),
+          eq(routine.userId, 'system'),
+          eq(routine.isPublic, true),
+        ),
+      ),
+    )
+
+  if (!routineAccess.length) {
+    throw new Error('Rutinitas tidak ditemukan atau tidak dapat dibagikan')
   }
 
   // 1. Find receiver by username
@@ -189,19 +321,17 @@ export async function shareRoutineToUser(routineId: number, receiverUsername: st
     throw new Error('Anda tidak dapat membagikan rutinitas kepada diri sendiri')
   }
 
-  const routineShareTable = require('@/lib/db/schema').routineShare
-
   // 2. Check if already shared and pending
   const existingShare = await db
-    .select()
-    .from(routineShareTable)
+    .select({ id: routineShare.id })
+    .from(routineShare)
     .where(
       and(
-        eq(routineShareTable.routineId, routineId),
-        eq(routineShareTable.senderId, senderId),
-        eq(routineShareTable.receiverId, receiverId),
-        eq(routineShareTable.status, 'pending')
-      )
+        eq(routineShare.routineId, routineId),
+        eq(routineShare.senderId, senderId),
+        eq(routineShare.receiverId, receiverId),
+        eq(routineShare.status, 'pending'),
+      ),
     )
 
   if (existingShare.length > 0) {
@@ -209,7 +339,7 @@ export async function shareRoutineToUser(routineId: number, receiverUsername: st
   }
 
   // 3. Insert routine share record
-  await db.insert(routineShareTable).values({
+  await db.insert(routineShare).values({
     routineId,
     senderId,
     receiverId,
@@ -222,109 +352,106 @@ export async function shareRoutineToUser(routineId: number, receiverUsername: st
 // Get pending shared routines for logged-in user
 export async function getPendingSharedRoutines() {
   const userId = await getUserId()
-  const routineShareTable = require('@/lib/db/schema').routineShare
 
   const pendingShares = await db
     .select({
-      id: routineShareTable.id,
-      routineId: routineShareTable.routineId,
-      status: routineShareTable.status,
-      createdAt: routineShareTable.createdAt,
+      id: routineShare.id,
+      routineId: routineShare.routineId,
+      status: routineShare.status,
+      createdAt: routineShare.createdAt,
       routineName: routine.name,
       routineDescription: routine.description,
       senderName: user.name,
       senderUsername: user.username,
     })
-    .from(routineShareTable)
-    .innerJoin(routine, eq(routineShareTable.routineId, routine.id))
-    .innerJoin(user, eq(routineShareTable.senderId, user.id))
+    .from(routineShare)
+    .innerJoin(routine, eq(routineShare.routineId, routine.id))
+    .innerJoin(user, eq(routineShare.senderId, user.id))
     .where(
       and(
-        eq(routineShareTable.receiverId, userId),
-        eq(routineShareTable.status, 'pending')
-      )
+        eq(routineShare.receiverId, userId),
+        eq(routineShare.status, 'pending'),
+      ),
     )
 
   return pendingShares
 }
 
-// Accept or decline a shared routine
+// Accept or decline a shared routine atomically (prevents double-accept duplicates)
 export async function respondToSharedRoutine(shareId: number, action: 'accept' | 'decline') {
   const userId = await getUserId()
-  const routineShareTable = require('@/lib/db/schema').routineShare
 
-  // 1. Verify share record exists and belongs to current user
-  const shareResult = await db
-    .select()
-    .from(routineShareTable)
-    .where(
-      and(
-        eq(routineShareTable.id, shareId),
-        eq(routineShareTable.receiverId, userId)
+  await db.transaction(async (tx) => {
+    // 1. Atomically claim the pending share record
+    const claimed = await tx
+      .update(routineShare)
+      .set({ status: action === 'accept' ? 'accepted' : 'declined' })
+      .where(
+        and(
+          eq(routineShare.id, shareId),
+          eq(routineShare.receiverId, userId),
+          eq(routineShare.status, 'pending'),
+        ),
       )
-    )
-
-  if (!shareResult.length) {
-    throw new Error('Data berbagi rutinitas tidak ditemukan')
-  }
-
-  const shareRecord = shareResult[0]
-
-  if (action === 'accept') {
-    // 2. Fetch source routine
-    const sourceRoutineData = await db
-      .select()
-      .from(routine)
-      .where(eq(routine.id, shareRecord.routineId))
-
-    if (!sourceRoutineData.length) {
-      throw new Error('Rutinitas asal tidak ditemukan')
-    }
-
-    const sourceRoutine = sourceRoutineData[0]
-
-    // 3. Fetch source exercises
-    const sourceExercises = await db
-      .select()
-      .from(routineExercise)
-      .where(eq(routineExercise.routineId, shareRecord.routineId))
-      .orderBy(routineExercise.orderIndex)
-
-    // 4. Create new routine for receiver
-    const newRoutineInsert = await db
-      .insert(routine)
-      .values({
-        userId,
-        name: sourceRoutine.name,
-        description: sourceRoutine.description,
-        isPublic: false,
-        isActive: true,
-      })
       .returning()
 
-    const newRoutine = newRoutineInsert[0]
-
-    // 5. Copy exercises to new routine
-    for (const se of sourceExercises) {
-      await db.insert(routineExercise).values({
-        routineId: newRoutine.id,
-        exerciseId: se.exerciseId,
-        sets: se.sets,
-        reps: se.reps,
-        weight: se.weight,
-        duration: se.duration,
-        rest: se.rest,
-        orderIndex: se.orderIndex,
-      })
+    if (!claimed.length) {
+      throw new Error('Data berbagi rutinitas tidak ditemukan atau sudah diproses')
     }
-  }
 
-  // 6. Update share record status to accepted/declined
-  await db
-    .update(routineShareTable)
-    .set({ status: action === 'accept' ? 'accepted' : 'declined' })
-    .where(eq(routineShareTable.id, shareId))
+    const shareRecord = claimed[0]
+
+    if (action === 'accept') {
+      // 2. Fetch source routine
+      const sourceRoutineData = await tx
+        .select()
+        .from(routine)
+        .where(eq(routine.id, shareRecord.routineId))
+
+      if (!sourceRoutineData.length) {
+        throw new Error('Rutinitas asal tidak ditemukan')
+      }
+
+      const sourceRoutine = sourceRoutineData[0]
+
+      // 3. Fetch source exercises
+      const sourceExercises = await tx
+        .select()
+        .from(routineExercise)
+        .where(eq(routineExercise.routineId, shareRecord.routineId))
+        .orderBy(routineExercise.orderIndex)
+
+      // 4. Create new routine for receiver
+      const [newRoutine] = await tx
+        .insert(routine)
+        .values({
+          userId,
+          name: sourceRoutine.name,
+          description: sourceRoutine.description,
+          isPublic: false,
+          isActive: true,
+        })
+        .returning()
+
+      // 5. Batch-copy exercises to new routine
+      if (sourceExercises.length > 0) {
+        await tx.insert(routineExercise).values(
+          sourceExercises.map((se) => ({
+            routineId: newRoutine.id,
+            exerciseId: se.exerciseId,
+            sets: se.sets,
+            reps: se.reps,
+            weight: se.weight,
+            duration: se.duration,
+            rest: se.rest,
+            orderIndex: se.orderIndex,
+          })),
+        )
+      }
+    }
+  })
 
   revalidatePath('/routines')
+  revalidatePath('/')
   return { success: true }
 }

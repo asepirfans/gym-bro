@@ -197,6 +197,27 @@ body:has(.warm-dialog[open]) { overflow: hidden; }
 .history-row { border-radius: 20px; }
 .history-row > div { flex-wrap: wrap; gap: 18px; }
 
+.dino-break-toggle { width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid #d9cdbb; border-radius: 12px; background: #fffdf9; color: #342b25; font-size: 12px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; transition: background 160ms, border-color 160ms; }
+.dino-break-toggle:hover { background: #f6f0e6; border-color: #9c826b; }
+.dino-break-shell { border: 1px solid #d9cdbb; border-radius: 14px; background: #fffdf9; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.dino-break-hud { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.dino-break-title { font-weight: 650; color: #342b25; }
+.dino-break-scores { display: inline-flex; align-items: center; gap: 10px; font-variant-numeric: tabular-nums; }
+.dino-break-scores > span { color: #6f6257; font-size: 11px; }
+.dino-break-scores > strong { color: #342b25; font-size: 13px; font-weight: 700; }
+.dino-break-scores > strong.is-milestone { color: #ad4d31; }
+.dino-break-stage { position: relative; display: block; width: 100%; min-height: 96px; padding: 0; border: 1px solid #9c826b; border-radius: 10px; background: #f6f0e6; overflow: hidden; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.dino-break-stage:hover { border-color: #ad4d31; }
+.dino-break-canvas { display: block; width: 100%; height: auto; aspect-ratio: 320 / 128; image-rendering: pixelated; }
+.dino-break-overlay { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: calc(100% - 16px); padding: 5px 10px; border-radius: 8px; border: 1px solid #d9cdbb; background: #fffdf9eb; color: #342b25; font-size: 11px; font-weight: 600; text-align: center; line-height: 1.35; pointer-events: none; }
+.dino-break-actions { display: flex; align-items: center; gap: 8px; }
+.dino-break-jump-btn { flex: 1; min-height: 44px; padding: 0 14px; border: 1px solid transparent; border-radius: 10px; background: #ad4d31; color: #fffdf9; font-size: 13px; font-weight: 650; display: inline-flex; align-items: center; justify-content: center; gap: 6px; touch-action: manipulation; user-select: none; -webkit-user-select: none; transition: background 140ms, transform 120ms; }
+.dino-break-jump-btn:hover { background: #963f29; }
+.dino-break-jump-btn:active { transform: scale(.98); }
+.dino-break-icon-btn { min-width: 44px; min-height: 44px; padding: 0; border: 1px solid #9c826b; border-radius: 10px; background: #fffdf9; color: #342b25; display: inline-grid; place-items: center; transition: background 140ms, border-color 140ms, color 140ms; }
+.dino-break-icon-btn:hover { background: #f1e8dc; }
+.dino-break-icon-btn[aria-pressed='true'] { background: #f5e5d8; border-color: #ad4d31; color: #963f29; }
+
 .landing { background: #f8f5ef; color: #342b25; }
 .landing-nav { max-width: 1280px; margin: auto; padding: 23px 6%; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
 .landing-nav nav { display: none; gap: 30px; font-size: 13px; color: #77695d; }

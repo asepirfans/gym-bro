@@ -52,10 +52,11 @@ export default function WorkoutsClient({ userId, initialWorkouts }: { userId: st
   }
 
   const handleSaveName = async (id: number) => {
-    if (!editValue.trim()) return
+    const cleanName = editValue.trim()
+    if (!cleanName) return
     try {
-      await updateWorkoutName(id, editValue.trim())
-      setWorkouts(workouts.map((w) => w.id === id ? { ...w, name: editValue.trim() } : w))
+      await updateWorkoutName(id, cleanName)
+      setWorkouts((prev) => prev.map((w) => w.id === id ? { ...w, name: cleanName } : w))
       setEditingId(null)
       success('Nama diperbarui', 'Nama workout berhasil disimpan.')
     } catch (err) {
@@ -99,6 +100,10 @@ export default function WorkoutsClient({ userId, initialWorkouts }: { userId: st
                         type="text"
                         value={editValue}
                         onChange={(e) => setEditValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleSaveName(workout.id)
+                          if (e.key === 'Escape') setEditingId(null)
+                        }}
                         className="flex-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-sm text-white focus:outline-none focus:border-orange-500 font-semibold"
                         autoFocus
                       />
@@ -140,7 +145,7 @@ export default function WorkoutsClient({ userId, initialWorkouts }: { userId: st
                   )}
                   <div className="mt-2 flex flex-wrap gap-4 text-sm text-slate-400">
                     <span>{formatDate(workout.startedAt)}</span>
-                     {workout.duration && (
+                     {workout.duration != null && workout.duration > 0 && (
                        <span>
                          {workout.duration < 60
                            ? `${workout.duration} min`

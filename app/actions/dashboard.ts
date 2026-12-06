@@ -2,6 +2,7 @@
 
 import { pool } from '@/lib/db'
 import { getSession } from '@/lib/simple-auth'
+import { computeWorkoutStreak } from '@/lib/workout-save'
 
 export async function getDashboardStats() {
   const session = await getSession()
@@ -12,7 +13,7 @@ export async function getDashboardStats() {
     const [workoutsResult, routinesResult, progressResult, recentWorkoutsResult, allWorkoutsResult] = await Promise.all([
       pool.query(
       `SELECT COUNT(*) FROM "workout" 
-       WHERE "userid" = $1 AND "startedat" >= NOW() - INTERVAL '7 days'`,
+       WHERE "userid" = $1 AND "completedat" IS NOT NULL AND "startedat" >= NOW() - INTERVAL '7 days'`,
       [userId]
       ),
       pool.query(
@@ -57,70 +58,7 @@ export async function getDashboardStats() {
     }))
 
     const workoutDates = allWorkoutsResult.rows.map(row => new Date(row.startedat))
-
-    // Unique week starts (in ms timestamp)
-    const uniqueWeeks = Array.from(new Set(workoutDates.map(d => {
-      const wStart = new Date(d)
-      const day = wStart.getDay()
-      const diff = wStart.getDate() - day + (day === 0 ? -6 : 1)
-      wStart.setDate(diff)
-      wStart.setHours(0, 0, 0, 0)
-      return wStart.getTime()
-    }))).sort((a, b) => b - a)
-
-    // Current week start (Monday 00:00:00)
-    const now = new Date()
-    const currentDay = now.getDay()
-    const currentDiff = now.getDate() - currentDay + (currentDay === 0 ? -6 : 1)
-    const currentWeekStart = new Date(now.setDate(currentDiff))
-    currentWeekStart.setHours(0, 0, 0, 0)
-    const currentWeekTime = currentWeekStart.getTime()
-
-    const oneWeekMs = 7 * 24 * 60 * 60 * 1000
-
-    let currentStreak = 0
-    let activeStreak = false
-    
-    if (uniqueWeeks.length > 0) {
-      const newestWeek = uniqueWeeks[0]
-      if (newestWeek === currentWeekTime || newestWeek === currentWeekTime - oneWeekMs) {
-        activeStreak = true
-        currentStreak = 1
-        let expectedWeek = newestWeek - oneWeekMs
-        for (let i = 1; i < uniqueWeeks.length; i++) {
-          if (uniqueWeeks[i] === expectedWeek) {
-            currentStreak++
-            expectedWeek -= oneWeekMs
-          } else if (uniqueWeeks[i] < expectedWeek) {
-            break;
-          }
-        }
-      }
-    }
-
-    let bestStreak = 0
-    if (uniqueWeeks.length > 0) {
-      const sortedWeeksAsc = [...uniqueWeeks].sort((a, b) => a - b)
-      let tempStreak = 1
-      bestStreak = 1
-      for (let i = 1; i < sortedWeeksAsc.length; i++) {
-        if (sortedWeeksAsc[i] === sortedWeeksAsc[i - 1] + oneWeekMs) {
-          tempStreak++
-          if (tempStreak > bestStreak) {
-            bestStreak = tempStreak
-          }
-        } else {
-          tempStreak = 1
-        }
-      }
-    }
-
-    const streak = {
-      currentStreak,
-      bestStreak,
-      activeStreak,
-      workedOutThisWeek: uniqueWeeks.includes(currentWeekTime)
-    }
+    const streak = computeWorkoutStreak(workoutDates)
 
     return {
       workoutsCount,
@@ -166,21 +104,29 @@ export async function getProgressStats() {
                SUM(COALESCE(ws.reps, 0) * COALESCE(ws.weight, 0))::integer as volume
        FROM "workout" w
        JOIN "workoutSet" ws ON ws."workoutid" = w.id
-       WHERE w."userid" = $1 AND w."startedat" >= NOW() - INTERVAL '7 days'
+       WHERE w."userid" = $1 AND w."completedat" IS NOT NULL AND w."startedat" >= NOW() - INTERVAL '7 days'
        GROUP BY TO_CHAR(w."startedat", 'Dy'), DATE_TRUNC('day', w."startedat")
        ORDER BY DATE_TRUNC('day', w."startedat")`,
       [userId]
       ),
       pool.query(
-      `SELECT TO_CHAR(w."startedat", 'Mon') as month, 
-              COUNT(DISTINCT w.id) as workouts,
-              SUM(COALESCE(ws.reps, 0) * COALESCE(ws.weight, 0))::integer as "totalVolume",
-              AVG(COALESCE(w.duration, 0))::integer as "avgDuration"
-       FROM "workout" w
-       LEFT JOIN "workoutSet" ws ON ws."workoutid" = w.id
-       WHERE w."userid" = $1 AND w."startedat" >= NOW() - INTERVAL '6 months'
-       GROUP BY TO_CHAR(w."startedat", 'Mon'), DATE_TRUNC('month', w."startedat")
-       ORDER BY DATE_TRUNC('month', w."startedat")`,
+      `WITH workout_totals AS (
+         SELECT w.id,
+                w."startedat",
+                COALESCE(w.duration, 0) as duration,
+                COALESCE(SUM(COALESCE(ws.reps, 0) * COALESCE(ws.weight, 0)), 0) as volume
+         FROM "workout" w
+         LEFT JOIN "workoutSet" ws ON ws."workoutid" = w.id
+         WHERE w."userid" = $1 AND w."completedat" IS NOT NULL AND w."startedat" >= NOW() - INTERVAL '6 months'
+         GROUP BY w.id, w."startedat", w.duration
+       )
+       SELECT TO_CHAR("startedat", 'Mon') as month,
+              COUNT(*) as workouts,
+              SUM(volume)::integer as "totalVolume",
+              ROUND(AVG(duration))::integer as "avgDuration"
+       FROM workout_totals
+       GROUP BY TO_CHAR("startedat", 'Mon'), DATE_TRUNC('month', "startedat")
+       ORDER BY DATE_TRUNC('month', "startedat")`,
       [userId]
       ),
       pool.query(
@@ -190,7 +136,7 @@ export async function getProgressStats() {
        FROM "workout" w
        JOIN "workoutSet" ws ON ws."workoutid" = w.id
        JOIN "exercise" e ON ws."exerciseid" = e.id
-       WHERE w."userid" = $1
+       WHERE w."userid" = $1 AND w."completedat" IS NOT NULL
        GROUP BY e.category`,
       [userId]
       ),
@@ -514,6 +460,14 @@ export async function deleteProgressRecord(id: number) {
 export async function logoutAction() {
   const { cookies } = await import('next/headers')
   const cookieStore = await cookies()
+  const sessionToken = cookieStore.get('better-auth.session_token')?.value
+  if (sessionToken) {
+    try {
+      await pool.query('DELETE FROM "session" WHERE token = $1', [sessionToken])
+    } catch (error) {
+      console.error('Failed to revoke session token:', error)
+    }
+  }
   cookieStore.delete('better-auth.session_token')
 }
 

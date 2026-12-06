@@ -27,6 +27,8 @@ export default function ProgressAnalytics() {
 function ProgressStatistics() {
   const [data, setData] = useState<ProgressData | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [retry, setRetry] = useState(0)
   const [showAllRecords, setShowAllRecords] = useState(false)
   const { confirm, success, error } = useToast()
 
@@ -55,21 +57,35 @@ function ProgressStatistics() {
   }
 
   useEffect(() => {
+    let cancelled = false
     async function load() {
+      setLoading(true)
+      setLoadFailed(false)
       try {
         const stats = await getProgressStats()
-        setData(stats as any)
+        if (!cancelled) setData(stats as any)
       } catch (err) {
         console.error('Failed to fetch progress stats:', err)
+        if (!cancelled) setLoadFailed(true)
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
     load()
-  }, [])
+    return () => { cancelled = true }
+  }, [retry])
 
   if (loading) {
-    return <div className="text-center text-slate-400 py-12">Memuat statistik progres...</div>
+    return <div role="status" className="text-center text-slate-400 py-12">Memuat statistik progres...</div>
+  }
+
+  if (loadFailed) {
+    return (
+      <Card role="alert" className="border-slate-800 bg-slate-900/50 p-8 text-center max-w-xl mx-auto space-y-4">
+        <p className="text-slate-300">Statistik progres belum bisa dimuat. Coba lagi sebentar lagi.</p>
+        <Button variant="outline" onClick={() => setRetry((value) => value + 1)}>Coba lagi</Button>
+      </Card>
+    )
   }
 
   const hasData = data && (data.personalRecords.length > 0 || data.monthlyProgress.some(m => m.workouts > 0))
@@ -146,11 +162,11 @@ function ProgressStatistics() {
           <CardContent>
             <div id="personal-records-list" className="grid gap-4 md:grid-cols-2">
               {(showAllRecords ? data.personalRecords : data.personalRecords.slice(0, 5)).map((pr) => {
-                const diff = pr.weight - pr.maxWeight
+                const diff = Number((pr.weight - pr.maxWeight).toFixed(2))
                 const isDown = diff < 0
 
                 return (
-                  <div key={pr.exercise} className="relative rounded-lg border border-slate-700 bg-slate-800/50 p-4 flex flex-col justify-between group">
+                  <div key={pr.id} className="relative rounded-lg border border-slate-700 bg-slate-800/50 p-4 flex flex-col justify-between group">
                     <div>
                       <div className="flex items-start justify-between gap-4">
                         <p className="text-sm text-slate-400 font-semibold">{pr.exercise}</p>
@@ -198,7 +214,7 @@ function ProgressStatistics() {
                     </div>
                     
                     <p className="mt-3 text-[10px] text-slate-500 font-medium">
-                      Dicatat: {new Date(pr.date).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })}
+                      Dicatat: {new Date(`${pr.date}T12:00:00`).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' })}
                     </p>
                   </div>
                 )

@@ -11,18 +11,27 @@ function hashPassword(password: string): string {
 export async function POST(request: Request) {
   try {
     const { email, password, name } = await request.json()
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
+    const cleanName = typeof name === 'string' ? name.trim() : ''
 
-    if (!email || !password || !name) {
+    if (!cleanEmail || typeof password !== 'string' || !password || !cleanName) {
       return Response.json(
         { error: 'Missing required fields' },
         { status: 400 }
       )
     }
 
-    // Check if user exists
+    if (password.length < 8) {
+      return Response.json(
+        { error: 'Password must be at least 8 characters' },
+        { status: 400 }
+      )
+    }
+
+    // Check if user exists (case-insensitive)
     const existingUser = await pool.query(
-      'SELECT id FROM "user" WHERE email = $1',
-      [email]
+      'SELECT id FROM "user" WHERE LOWER(email) = LOWER($1)',
+      [cleanEmail]
     )
 
     if (existingUser.rows.length > 0) {
@@ -38,7 +47,7 @@ export async function POST(request: Request) {
 
     await pool.query(
       'INSERT INTO "user" (id, email, name, emailVerified) VALUES ($1, $2, $3, true)',
-      [userId, email, name]
+      [userId, cleanEmail, cleanName]
     )
 
     // Create account (for password storage)
@@ -46,7 +55,7 @@ export async function POST(request: Request) {
       'INSERT INTO "account" (id, accountId, providerId, userId, password) VALUES ($1, $2, $3, $4, $5)',
       [
         crypto.randomBytes(16).toString('hex'),
-        email,
+        cleanEmail,
         'password',
         userId,
         passwordHash
